@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dumate-daily"
-version = "1.0.0"
+version = "1.1.0"
 description = "Baidu DuMate daily login bonus + booster-plan runner with strict server-side readback"
 readme = "README.md"
 requires-python = ">=3.9"
