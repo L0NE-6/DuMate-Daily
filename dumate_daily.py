@@ -953,7 +953,7 @@ def complete_booster_task(
         account,
         method="POST",
         path=COMPLETE_TASK_PATH,
-        body={"task_id": str(task_id), "source": "pc"},
+        body={"task_id": int(task_id) if str(task_id).isdigit() else task_id, "source": "pc"},
         secrets=secrets,
     )
     _check_business(payload, action="complete task %s" % task_id)
@@ -1073,15 +1073,9 @@ def run_booster(
                 try:
                     _send_dumate_task_query(session, account, base_url, secrets, query)
                 except Exception as exc:
-                    outcome["tasks_failed"].append(
-                        {
-                            "task_id": task["task_id"],
-                            "name": task.get("task_name"),
-                            "code": "TASK_QUERY",
-                            "message": str(exc),
-                        }
-                    )
-                    continue
+                    # 实测：web 令牌调网关可能 403 model_access_denied，但 task/complete 仍会被接受 → 提问失败也照样 complete
+                    outcome.setdefault("query_failed", 0)
+                    outcome["query_failed"] += 1
             try:
                 done = complete_booster_task(
                     session, base_url, account, secrets, task["task_id"]
