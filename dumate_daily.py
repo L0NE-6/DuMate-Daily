@@ -43,6 +43,16 @@ NOTIFY_POLICY_ENV = "DUMATE_NOTIFY_POLICY"
 
 LOGIN_BONUS_INFO_PATH = "/api/dumate/points/loginBonusInfo"
 LOGIN_BONUS_CLAIM_PATH = "/api/dumate/points/loginBonus"
+# 新手引导任务（newbie_task）：status / options / progress / action
+NEWBIE_TASK_STATUS_PATH = "/api/ai_apaas/console/dumate/user_tasks/status"
+NEWBIE_TASK_OPTIONS_PATH = "/api/ai_apaas/console/dumate/user_tasks/options"
+NEWBIE_TASK_PROGRESS_PATH = "/api/ai_apaas/console/dumate/user_tasks/progress"
+NEWBIE_TASK_ACTION_PATH = "/api/ai_apaas/console/dumate/user_tasks/action"
+NEWBIE_TASK_TYPE = "newbie_task"
+NEWBIE_STAGE_ORDER = {"not_started": 0, "get_to_know": 1, "install_skill": 2, "start_task": 3, "completed": 4}
+# 分享广场每日浏览奖励
+SHARE_REWARD_CLAIM_PATH = "/api/dumate/share/square/reward/claim"
+SHARE_PROFILE_PATH = "/api/dumate/share/square/user/profile"
 QUOTA_OVERVIEW_PATH = (
     "/api/dumate/points/quota_overview"
     "?timezone=Asia%2FShanghai&clientType=desktop&ignoreLoginBonus=true"
@@ -1024,6 +1034,189 @@ def booster_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "draws_done": sum(int((item.get("draw") or {}).get("done") or 0) for item in outcomes),
     }
 
+# ── 新手引导任务（newbie_task）──
+def _first_option_key(items: Any) -> str:
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return ""
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        key = str(item.get("option_key") or item.get("key") or "").strip()
+        if key:
+            return key
+    return ""
+
+
+def parse_newbie_status(payload: Any) -> dict[str, Any]:
+    body = _unwrap(payload)
+    stage = str(body.get("stage") or body.get("status") or "").strip().lower()
+    if stage in ("completed", "done"):
+        stage = "completed"
+    return {
+        "stage": stage or "unknown",
+        "popup_closed": bool(body.get("popup_closed") or body.get("popupClosed")),
+        "raw": body,
+    }
+
+
+def _newbie_progress_body(stage: int, picks: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        "task_type": NEWBIE_TASK_TYPE,
+        "stage": int(stage),
+        "personas": [picks["persona"]] if picks.get("persona") else [],
+        "styles": [picks["style"]] if picks.get("style") else [],
+        "titles": [picks["title"]] if picks.get("title") else [],
+        "skills": [picks["skill"]] if picks.get("skill") else [],
+    }
+
+
+def run_newbie_task(
+    session: requests.Session,
+    base_url: str,
+    account: Mapping[str, Any],
+    secrets: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """完成 DuMate 新手引导任务（3 步进度 + task_complete），并回读 stage=completed。"""
+    outcome: dict[str, Any] = {
+        "ok": False,
+        "status": "failed",
+        "stage_before": "",
+        "stage_after": "",
+        "steps": [],
+        "error": None,
+    }
+    try:
+        status_body, _ = _request_json(
+            session,
+            "GET",
+            base_url + NEWBIE_TASK_STATUS_PATH + "?task_type=" + quote_plus(NEWBIE_TASK_TYPE),
+            headers=_headers(account, base_url=base_url, post=False),
+            secrets=secrets,
+        )
+        before = parse_newbie_status(status_body)
+        outcome["stage_before"] = before["stage"]
+        if before["stage"] == "completed":
+            outcome.update(ok=True, status="done", stage_after="completed")
+            return outcome
+        if dry_run:
+            outcome.update(ok=True, status="dry_run")
+            return outcome
+
+        options_body, _ = _request_json(
+            session,
+            "GET",
+            base_url + NEWBIE_TASK_OPTIONS_PATH + "?task_type=" + quote_plus(NEWBIE_TASK_TYPE),
+            headers=_headers(account, base_url=base_url, post=False),
+            secrets=secrets,
+        )
+        options = _unwrap(options_body)
+        picks = {
+            "persona": _first_option_key(options.get("personas")),
+            "style": _first_option_key(options.get("styles")),
+            "title": _first_option_key(options.get("titles")),
+            "skill": _first_option_key(options.get("skill_packs") or options.get("skillPacks")),
+        }
+        start = max(1, NEWBIE_STAGE_ORDER.get(before["stage"], 0))
+        for stage in range(start, 4):
+            payload, _ = _request_json(
+                session,
+                "POST",
+                base_url + NEWBIE_TASK_PROGRESS_PATH,
+                headers=_headers(account, base_url=base_url, post=True),
+                secrets=secrets,
+                json_body=_newbie_progress_body(stage, picks),
+            )
+            outcome["steps"].append({"stage": stage, "ok": True, "result": payload})
+        _request_json(
+            session,
+            "POST",
+            base_url + NEWBIE_TASK_ACTION_PATH,
+            headers=_headers(account, base_url=base_url, post=True),
+            secrets=secrets,
+            json_body={"task_type": NEWBIE_TASK_TYPE, "action": "task_complete"},
+        )
+        after_body, _ = _request_json(
+            session,
+            "GET",
+            base_url + NEWBIE_TASK_STATUS_PATH + "?task_type=" + quote_plus(NEWBIE_TASK_TYPE),
+            headers=_headers(account, base_url=base_url, post=False),
+            secrets=secrets,
+        )
+        after = parse_newbie_status(after_body)
+        outcome["stage_after"] = after["stage"]
+        if after["stage"] == "completed":
+            outcome.update(ok=True, status="claimed")
+        else:
+            outcome.update(status="confirming", error="task_complete 已提交但 stage 仍为 %s" % after["stage"])
+    except APIError as exc:
+        outcome["error"] = {"code": exc.result, "message": exc.message, "http_status": exc.http_status}
+    except Exception as exc:
+        outcome["error"] = {"code": "UNEXPECTED_ERROR", "message": _redact(exc, secrets)}
+    return outcome
+
+
+# ── 分享广场每日奖励 ──
+def run_share_reward(
+    session: requests.Session,
+    base_url: str,
+    account: Mapping[str, Any],
+    secrets: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """领取分享广场每日浏览奖励（POST /api/dumate/share/square/reward/claim）。"""
+    outcome: dict[str, Any] = {"ok": False, "status": "failed", "reward_count": 0, "total_points": None, "error": None}
+    try:
+        if dry_run:
+            profile_body, _ = _request_json(
+                session,
+                "GET",
+                base_url + SHARE_PROFILE_PATH,
+                headers=_headers(account, base_url=base_url, post=False),
+                secrets=secrets,
+            )
+            profile = _unwrap(profile_body)
+            outcome.update(
+                ok=True,
+                status="dry_run",
+                role=str(profile.get("role") or ""),
+                daily_reward=_number(profile.get("dailyReward") or profile.get("daily_reward")),
+                first_reward=_number(profile.get("firstReward") or profile.get("first_reward")),
+            )
+            return outcome
+        payload, _ = _request_json(
+            session,
+            "POST",
+            base_url + SHARE_REWARD_CLAIM_PATH,
+            headers=_headers(account, base_url=base_url, post=True),
+            secrets=secrets,
+            json_body={},
+        )
+        body = _unwrap(payload)
+        count = _number(body.get("rewardCount") if "rewardCount" in body else body.get("reward_count"))
+        total = _number(body.get("totalPoints") if "totalPoints" in body else body.get("total_points"))
+        outcome["reward_count"] = int(count) if count is not None else 0
+        outcome["total_points"] = total
+        outcome.update(ok=True, status="claimed" if outcome["reward_count"] > 0 else "done")
+    except APIError as exc:
+        outcome["error"] = {"code": exc.result, "message": exc.message, "http_status": exc.http_status}
+    except Exception as exc:
+        outcome["error"] = {"code": "UNEXPECTED_ERROR", "message": _redact(exc, secrets)}
+    return outcome
+
+
+def extras_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    newbie = [r.get("newbie") for r in results if isinstance(r.get("newbie"), Mapping)]
+    share = [r.get("share_reward") for r in results if isinstance(r.get("share_reward"), Mapping)]
+    return {
+        "newbie_claimed": sum(1 for item in newbie if item.get("status") == "claimed"),
+        "newbie_done": sum(1 for item in newbie if item.get("status") == "done"),
+        "share_rewards": sum(int(item.get("reward_count") or 0) for item in share),
+    }
+
+
 def _check_signin(
     account: Mapping[str, Any],
     *,
@@ -1250,6 +1443,21 @@ def check_account(
             device=str(options.get("device") or DEFAULT_DEVICE),
             version=str(options.get("version") or DEFAULT_CLIENT_VERSION),
         )
+        if options.get("extras", True) and not options.get("only_tasks"):
+            result["newbie"] = run_newbie_task(
+                session,
+                resolved_base_url,
+                account,
+                secrets,
+                dry_run=bool(options.get("dry_run")),
+            )
+            result["share_reward"] = run_share_reward(
+                session,
+                resolved_base_url,
+                account,
+                secrets,
+                dry_run=bool(options.get("dry_run")),
+            )
     except Exception as exc:
         result["booster"] = {
             "ok": False,
@@ -1301,6 +1509,7 @@ def build_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             1 for result in results if result.get("result") == "ALREADY_CLAIMED"
         ),
         "booster": booster_summary(results),
+        "extras": extras_summary(results),
         "results": [dict(result) for result in results],
     }
 
@@ -1508,6 +1717,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="complete booster tasks but do not draw",
     )
     parser.add_argument(
+        "--no-extras",
+        action="store_true",
+        help="skip the newbie onboarding task and share-square daily reward",
+    )
+    parser.add_argument(
         "--max-draw",
         type=int,
         default=0,
@@ -1552,6 +1766,7 @@ def main(
         "contact": str(args.contact or ""),
         "only_tasks": list(args.task or []),
         "booster_only": bool(args.booster_only),
+        "extras": not args.no_extras,
     }
     try:
         accounts = load_accounts(env)

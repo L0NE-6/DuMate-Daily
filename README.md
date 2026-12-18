@@ -174,6 +174,17 @@ python dumate_daily.py --query              # 只查签到状态，不动充能
 ---
 
 <a id="credentials"></a>
+### 新手引导任务与分享广场奖励
+
+脚本在充能计划之后还会执行：
+
+- **新手引导任务**（`newbie_task`）：`GET /api/ai_apaas/console/dumate/user_tasks/status?task_type=newbie_task`
+  → `options` → `POST progress`（stage 1~3）→ `POST action {action:"task_complete"}`
+  → 回读 `stage=completed`
+- **分享广场每日奖励**：`POST /api/dumate/share/square/reward/claim`（`rewardCount>0` 记为本次到账）
+- `--no-extras` 可跳过这两项；`--booster-dry-run` 时只读不写
+
+
 ## 🔐 凭据格式
 
 | 变量 | 必填 | 说明 |
