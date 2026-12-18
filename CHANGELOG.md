@@ -10,6 +10,9 @@ All notable changes to DuMate Daily are documented in this file.
   `FIRST_PRO_AUTO_RENEW` / `PRO_AUTO_RENEW` / `COFFEE2026` 直接跳过（需真实客户端/邀请/付费）
 - `QUERY_INPUT`：先走模型网关真的提一次问（`X-Dumate-Ask-Scene: task`，`deepseek-v41-flash`，stream 读完即止），再 `task/complete`
 - `task/complete` body 带 `source: "pc"`
+- `task_id` 传数字（字符串返回 400 参数错误:TaskID）
+- `QUERY_INPUT` 网关提问 403 时仍尝试 `task/complete`（实测服务端仍接受）
+- `INVITED`（兑换好友邀请码）未兑换时跳过
 
 ## [1.1.0] - 2026-11-28
 
