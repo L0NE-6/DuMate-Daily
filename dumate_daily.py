@@ -838,6 +838,112 @@ def fetch_booster_tasks(
     return parse_tasks(payload)
 
 
+DUMATE_TASK_NEVER = {
+    "DUAL_LOGIN",
+    "MOBILE_PUSH",
+    "DOWNLOAD_MOBILE_CHAT",
+    "INVITATION",
+    "FIRST_PRO_AUTO_RENEW",
+    "PRO_AUTO_RENEW",
+    "COFFEE2026",
+}
+DUMATE_CHANNEL = "1064598n"
+DUMATE_CHAT_URL = "https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions"
+DUMATE_TASK_QUERY_MODEL = "deepseek-v41-flash"
+
+
+def _dumate_task_kind(task: Mapping[str, Any]) -> str:
+    task_type = str(task.get("task_type") or "").strip().upper()
+    if task_type in DUMATE_TASK_NEVER:
+        return "never"
+    if task_type == "QUERY_INPUT":
+        return "query"
+    return "report"
+
+
+def _dumate_gateway_device_id(account: Mapping[str, Any]) -> str:
+    sid = ""
+    for item in account.get("cookies") or []:
+        if getattr(item, "name", "") == "bce-sessionid":
+            sid = str(getattr(item, "value", ""))
+            break
+    account_id = "dumate_" + hashlib.sha256(sid.encode()).hexdigest()[:16]
+    digest = hashlib.sha256(("magpie-dumate:device:" + account_id).encode()).digest()[:16]
+    buf = bytearray(digest)
+    buf[6] = (buf[6] & 0x0F) | 0x40
+    buf[8] = (buf[8] & 0x3F) | 0x80
+    h = bytes(buf).hex()
+    guid = "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+    return "1|windows." + hmac.new(guid.encode(), b"qianfan", hashlib.sha256).hexdigest()
+
+
+def _dumate_gateway_token(session, account: Mapping[str, Any], base_url: str, secrets: Sequence[str]) -> str:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+        "Referer": base_url + "/",
+        "Origin": base_url,
+        "X-Requested-With": "XMLHttpRequest",
+        "dumate-version": DEFAULT_CLIENT_VERSION,
+        "X-Dumate-Client-Type": "desktop",
+        "X-Dumate-Device-Id": _dumate_gateway_device_id(account),
+        "X-Dumate-Channel": DUMATE_CHANNEL,
+        "Accept-Language": "zh-CN",
+        "Cookie": str(account.get("cookie_header", "")),
+        "csrftoken": str(account.get("csrf", "") or ""),
+    }
+    payload, _status = _request_json(
+        session, "GET", base_url + "/api/dumate/app/token/get", headers=headers, secrets=secrets
+    )
+    if not isinstance(payload, Mapping) or payload.get("success") is False:
+        raise APIError("GATEWAY_TOKEN", "token/get 失败")
+    result = payload.get("result") if isinstance(payload.get("result"), Mapping) else {}
+    token = str(result.get("token") or payload.get("token") or "").strip()
+    if not token:
+        raise APIError("GATEWAY_TOKEN", "token/get 未返回 token")
+    return token
+
+
+def _send_dumate_task_query(session, account: Mapping[str, Any], base_url: str, secrets: Sequence[str], query: str) -> None:
+    token = _dumate_gateway_token(session, account, base_url, secrets)
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": USER_AGENT,
+        "X-Dumate-Ask-Scene": "task",
+        "X-Dumate-Device-Id": _dumate_gateway_device_id(account),
+        "X-Dumate-Channel": DUMATE_CHANNEL,
+        "X-Dumate-Client-Type": "desktop",
+        "dumate-version": DEFAULT_CLIENT_VERSION,
+        "Cookie": str(account.get("cookie_header", "")),
+    }
+    response = session.post(
+        DUMATE_CHAT_URL,
+        headers=headers,
+        json={
+            "model": DUMATE_TASK_QUERY_MODEL,
+            "max_tokens": 1024,
+            "stream": True,
+            "messages": [{"role": "user", "content": str(query)}],
+        },
+        timeout=REQUEST_TIMEOUT,
+        stream=True,
+    )
+    if response.status_code >= 400:
+        raise APIError("TASK_QUERY", "任务提问网关 HTTP %d" % response.status_code)
+    try:
+        for _chunk in response.iter_lines(decode_unicode=True):
+            break
+    except Exception:
+        pass
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
 def complete_booster_task(
     session, base_url, account, secrets, task_id: str
 ) -> dict[str, Any]:
@@ -847,7 +953,7 @@ def complete_booster_task(
         account,
         method="POST",
         path=COMPLETE_TASK_PATH,
-        body={"task_id": str(task_id)},
+        body={"task_id": str(task_id), "source": "pc"},
         secrets=secrets,
     )
     _check_business(payload, action="complete task %s" % task_id)
@@ -949,7 +1055,33 @@ def run_booster(
             outcome.update(ok=True, note="dry-run: booster reads only, nothing submitted")
             return outcome
 
+        outcome["skipped"] = []
         for task in pending:
+            kind = _dumate_task_kind(task)
+            if kind == "never":
+                outcome["skipped"].append(
+                    {"task_id": task["task_id"], "name": task.get("task_name"), "reason": "需真实客户端/邀请/付费"}
+                )
+                continue
+            if kind == "query":
+                query = str(task.get("query") or "").strip()
+                if not query:
+                    outcome["skipped"].append(
+                        {"task_id": task["task_id"], "name": task.get("task_name"), "reason": "无 query"}
+                    )
+                    continue
+                try:
+                    _send_dumate_task_query(session, account, base_url, secrets, query)
+                except Exception as exc:
+                    outcome["tasks_failed"].append(
+                        {
+                            "task_id": task["task_id"],
+                            "name": task.get("task_name"),
+                            "code": "TASK_QUERY",
+                            "message": str(exc),
+                        }
+                    )
+                    continue
             try:
                 done = complete_booster_task(
                     session, base_url, account, secrets, task["task_id"]

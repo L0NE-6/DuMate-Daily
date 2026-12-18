@@ -168,7 +168,25 @@ class RunBoosterTests(unittest.TestCase):
         self.assertEqual(result["draw"]["prizes"][0]["prize_name"], "100积分")
         completes = [c for c in calls if c[1].endswith("/task/complete")]
         self.assertEqual(len(completes), 1)
-        self.assertEqual(completes[0][2], {"task_id": "t2"})
+        self.assertEqual(completes[0][2], {"task_id": "t2", "source": "pc"})
+
+    def test_query_input_asks_first_and_never_types_skipped(self):
+        responses = {
+            "/growth-plan/page/status": {"enabled": True, "growth_plan_enable": True},
+            "/growth-plan/tasks": {"tasks": [
+                {"task_id": "n1", "task_name": "手机端登录", "task_type": "DUAL_LOGIN", "completed_count": 0, "repeat_count": 1},
+                {"task_id": "q1", "task_name": "查询输入", "task_type": "QUERY_INPUT", "query": "今天天气怎么样", "completed_count": 0, "repeat_count": 1},
+            ]},
+            "/growth-plan/task/complete": {"reward_count": 1},
+            "/growth-plan/draw/status": {"remaining_draws": 0},
+        }
+        asked = []
+        with mock.patch.object(dd, "_send_dumate_task_query", side_effect=lambda *a, **k: asked.append(a[-1])):
+            result, calls = self._run(responses, do_draw=False)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(asked, ["今天天气怎么样"])
+        self.assertEqual([c["task_id"] for c in result["completed"]], ["q1"])
+        self.assertEqual([c["task_id"] for c in result["skipped"]], ["n1"])
 
     def test_dry_run_writes_nothing(self):
         responses = {

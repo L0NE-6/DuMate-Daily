@@ -2,6 +2,15 @@
 
 All notable changes to DuMate Daily are documented in this file.
 
+## [1.2.0] - 2026-12-18
+
+### Added
+
+- 充能计划任务分类：`DUAL_LOGIN` / `MOBILE_PUSH` / `DOWNLOAD_MOBILE_CHAT` / `INVITATION` /
+  `FIRST_PRO_AUTO_RENEW` / `PRO_AUTO_RENEW` / `COFFEE2026` 直接跳过（需真实客户端/邀请/付费）
+- `QUERY_INPUT`：先走模型网关真的提一次问（`X-Dumate-Ask-Scene: task`，`deepseek-v41-flash`，stream 读完即止），再 `task/complete`
+- `task/complete` body 带 `source: "pc"`
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
