@@ -6,7 +6,7 @@
 
 **百度搭子每日登录积分 · 搭子充能计划 · 多账号隔离 · status → claim → status / points 严格回读**
 
-> 当前版本：**v1.2.0**（2026-12-18） · 签到 + 充能计划（任务分类 / QUERY_INPUT / source=pc） · 单文件运行 · 不把 HTTP 200 冒充成功
+> 当前版本：**v1.3.0**（2026-12-29） · 双端签到（PC + 网页）+ 版本门禁头 + 充能计划 · 单文件运行 · 不把 HTTP 200 冒充成功
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -54,7 +54,7 @@
 
 DuMate Daily 是 L0NE-6 原创维护的独立脚本，**一个脚本管两件事**：每日登录积分（签到）+ 搭子充能计划（做任务 / 抽奖 / 领奖）。一次运行、一条结果，不分两个入口。
 
-签到部分：
+签到部分（PC 端 + 网页/手机端，各自独立执行）：
 
 1. 读取领取前状态；
 2. 已领取时直接返回 `ALREADY_CLAIMED`；
@@ -98,15 +98,32 @@ GET /api/dumate/points/loginBonusInfo
 | `totalTimes` | 累计签到天数 |
 | `totalPoints` / `usedPoints` | 积分总览中的总额与已用额，二者之差用于展示剩余积分 |
 
+### 双端签到与版本门禁（2026-12）
+
+官方把每日登录积分拆成两个独立入口，两端各自 `loginBonusInfo → loginBonus → loginBonusInfo`：
+
+| 端 | Origin | 所需 Cookie | 说明 |
+| :--- | :--- | :--- | :--- |
+| PC 端 | `console.bce.baidu.com` | `bce-sessionid` + `bce-user-info`（csrftoken） | 写操作带 `csrftoken` |
+| 网页/手机端 | `dumate.baidu.com` | `BDUSS` | 浏览器 UA / Origin / Referer，不伪造 Device-ID |
+
+- 两端请求都带 `dumate-version` 与 `X-Dumate-Client-Type: desktop`：官方活动自 2026-12-22 起按客户端版本门禁，缺头或版本过低返回 `code=410105`（`VERSION_BLOCKED`，不是登录失效）。
+- Cookie 里只有一端凭据时只跑那一端；两端都有时分别检查，不因单端已领而提前结束。
+- 任一端到账即 `CLAIMED`（积分为两端 `totalPoints` 差额之和）；一端成功一端失败标 `PARTIAL`。
+- `signInDays` 含北京今天也视为今日已领（`hasIssued` 之外的第二证据）。
+
 ### 结果判定
 
 | 场景 | 结论 |
 | :--- | :--- |
-| 领取前 `hasIssued=true` | `ALREADY_CLAIMED` |
+| 领取前 `hasIssued=true` 或 `signInDays` 含今天 | `ALREADY_CLAIMED` |
 | POST 后 `hasIssued=true` 且积分增加 | `CLAIMED` |
+| 两端一端成功、一端失败 | `PARTIAL`，失败 |
 | POST 后 `hasIssued=true` 但积分未增加 | `CREDIT_UNCONFIRMED`，失败 |
 | POST 后 `hasIssued=false` | `CLAIM_NOT_APPLIED`，失败 |
+| 服务端返回 `code=410105` | `VERSION_BLOCKED`，失败（版本门禁） |
 | 登录页、302 登录跳转、401/403 | `AUTH_EXPIRED`，失败 |
+| 页面要求验证码/人机验证 | `CAPTCHA_REQUIRED`，失败 |
 | 状态字段缺失或无法解析 | `STATUS_UNRECOGNIZED`，失败 |
 
 ---
@@ -193,6 +210,8 @@ python dumate_daily.py --query              # 只查签到状态，不动充能
 | `DUMATE_COOKIE` | 二选一 | 单账号 Cookie，仅在 `DUMATE_COOKIES` 为空时使用。 |
 | `DUMATE_COOKIE_FILE` | 二选一 | 本地忽略文件路径；未设置时尝试读取 `~/.dumate-cookies`。 |
 | `DUMATE_BASE_URL` | ⬜ | 仅用于自建测试或接口迁移，默认官方控制台。 |
+| `DUMATE_WEB_BASE_URL` | ⬜ | 网页/手机端 origin，默认 `https://dumate.baidu.com`。 |
+| `DUMATE_CLIENT_VERSION` | ⬜ | 覆盖 `dumate-version` 请求头，默认 `1.0.103`（官方当前桌面端版本）。 |
 
 ### 必须包含的 Cookie
 
@@ -510,7 +529,7 @@ DuMate-Daily/
 
 ## 📦 版本与发布
 
-- 当前版本：`v1.2.0`（2026-12-18，任务分类 + QUERY_INPUT + task_id 数字）；
+- 当前版本：`v1.3.0`（2026-12-29，双端签到 + `dumate-version` 版本门禁 + `signInDays`）；
 - 每次实质更新单独发布版本，历史版本保留；
 - 公开包不得包含凭据、手机号、Cookie、CSRF、JWT、运行日志或本机路径。
 

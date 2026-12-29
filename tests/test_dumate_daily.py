@@ -439,5 +439,194 @@ class DuMateDailyTests(unittest.TestCase):
         self.assertEqual("second", output[0]["account"])
 
 
+DUAL_COOKIE = (
+    "bce-sessionid=session-secret; "
+    "bce-user-info=csrf-secret; "
+    "BDUSS=bduss-secret; "
+    "theme=dark"
+)
+
+
+def dual_account():
+    return dumate_daily.load_accounts(
+        {"DUMATE_COOKIE": "双端|" + DUAL_COOKIE}
+    )[0]
+
+
+class DuMateDualEndTests(unittest.TestCase):
+    def test_headers_carry_client_version_gate(self):
+        factory = SessionFactory([[bonus(True, 900, 30), quota(2000, 500)]])
+        _signin_check_account(
+            account(),
+            base_url="https://example.test",
+            session_factory=factory,
+        )
+        headers = factory.sessions[0].calls[0][2]["headers"]
+        self.assertEqual(dumate_daily.DEFAULT_CLIENT_VERSION, headers["dumate-version"])
+        self.assertEqual("desktop", headers["X-Dumate-Client-Type"])
+        self.assertRegex(headers["dumate-version"], r"^\d+\.\d+\.\d+$")
+
+    def test_version_gate_410105_is_not_auth_expiry(self):
+        factory = SessionFactory(
+            [[FakeResponse({"code": 410105, "success": False, "message": "您当前版本无法参加此活动"})]]
+        )
+        result = _signin_check_account(
+            account(),
+            base_url="https://example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("VERSION_BLOCKED", result["result"])
+        self.assertFalse(result["ok"])
+        self.assertIn("410105", result["message"])
+
+    def test_sign_in_days_marks_today_issued(self):
+        today = dumate_daily._beijing_today()
+        payload = api(
+            {
+                "hasIssued": False,
+                "totalPoints": "100",
+                "totalTimes": 3,
+                "signInDays": [today],
+            }
+        )
+        factory = SessionFactory([[payload, quota(500, 100)]])
+        result = _signin_check_account(
+            account(),
+            base_url="https://example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("ALREADY_CLAIMED", result["result"])
+        self.assertEqual(
+            ["GET", "GET"],
+            [call[0] for call in factory.sessions[0].calls],
+        )
+
+    def test_dual_end_claims_both_sides(self):
+        factory = SessionFactory(
+            [
+                [
+                    bonus(False, 100, 5),
+                    quota(1000, 200),
+                    api(True),
+                    bonus(True, 400, 6),
+                    quota(1300, 200),
+                ],
+                [
+                    bonus(False, 50, 2),
+                    api(True),
+                    bonus(True, 250, 3),
+                ],
+            ]
+        )
+        result = _signin_check_account(
+            dual_account(),
+            base_url="https://console.example.test",
+            web_base_url="https://web.example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("CLAIMED", result["result"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(500, result["credit"])
+        self.assertIn("pc", result["sides"])
+        self.assertIn("web", result["sides"])
+        self.assertEqual("CLAIMED", result["sides"]["web"]["result"])
+        web_calls = factory.sessions[1].calls
+        self.assertTrue(all("web.example.test" in call[1] for call in web_calls))
+        self.assertEqual("desktop", web_calls[0][2]["headers"]["X-Dumate-Client-Type"])
+        self.assertEqual(
+            dumate_daily.DEFAULT_CLIENT_VERSION,
+            web_calls[0][2]["headers"]["dumate-version"],
+        )
+
+    def test_web_only_cookie_runs_web_side(self):
+        account_web = dumate_daily.load_accounts(
+            {"DUMATE_COOKIE": "仅网页|BDUSS=bduss-secret"}
+        )[0]
+        factory = SessionFactory(
+            [
+                [
+                    bonus(False, 50, 2),
+                    api(True),
+                    bonus(True, 250, 3),
+                ]
+            ]
+        )
+        result = _signin_check_account(
+            account_web,
+            base_url="https://console.example.test",
+            web_base_url="https://web.example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("CLAIMED", result["result"])
+        self.assertEqual(200, result["credit"])
+
+    def test_partial_failure_reports_both_sides(self):
+        factory = SessionFactory(
+            [
+                [
+                    bonus(False, 100, 5),
+                    quota(1000, 200),
+                    api(True),
+                    bonus(True, 400, 6),
+                    quota(1300, 200),
+                ],
+                [
+                    FakeResponse({"code": 410105, "success": False, "message": "版本过低"}),
+                ],
+            ]
+        )
+        result = _signin_check_account(
+            dual_account(),
+            base_url="https://console.example.test",
+            web_base_url="https://web.example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("PARTIAL", result["result"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(300, result["credit"])
+        self.assertEqual("VERSION_BLOCKED", result["sides"]["web"]["result"])
+        self.assertEqual("CLAIMED", result["sides"]["pc"]["result"])
+
+    def test_cookie_without_either_session_is_rejected(self):
+        with self.assertRaises(dumate_daily.ConfigError):
+            dumate_daily.load_accounts({"DUMATE_COOKIE": "空|theme=dark"})
+
+    def test_claim_without_csrf_or_bduss_is_incomplete(self):
+        account_web = dumate_daily.load_accounts(
+            {"DUMATE_COOKIE": "仅会话|bce-sessionid=session-secret"}
+        )[0]
+        result = _signin_check_account(
+            account_web,
+            base_url="https://example.test",
+            session_factory=SessionFactory([]),
+        )
+        self.assertEqual("CREDENTIAL_INCOMPLETE", result["result"])
+
+    def test_dual_end_query_mode_reports_available(self):
+        factory = SessionFactory(
+            [
+                [bonus(False, 100, 5), quota(1000, 200)],
+                [bonus(False, 50, 2)],
+            ]
+        )
+        result = _signin_check_account(
+            dual_account(),
+            mode="query",
+            base_url="https://console.example.test",
+            web_base_url="https://web.example.test",
+            session_factory=factory,
+        )
+        self.assertEqual("AVAILABLE", result["result"])
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["claimed"])
+        self.assertEqual("AVAILABLE", result["sides"]["web"]["result"])
+
+    def test_parse_bonus_info_reads_sign_in_days(self):
+        parsed = dumate_daily.parse_bonus_info(
+            {"hasIssued": True, "totalPoints": 10, "totalTimes": 1, "signInDays": ["2026-12-29", "2026-12-28"]}
+        )
+        self.assertEqual(["2026-12-28", "2026-12-29"], parsed["sign_in_days"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,15 @@ GET loginBonusInfo
 
 HTTP 200 や POST 成功だけでは完了ではありません。
 
+## 二端チェックイン（2026-12）
+
+毎日のログインボーナスは二端に分かれました：PC 端 `console.bce.baidu.com`
+（`bce-sessionid` + `bce-user-info`）と Web/モバイル端 `dumate.baidu.com`（`BDUSS`）。
+全リクエストに `dumate-version` と `X-Dumate-Client-Type: desktop` を付けます。
+旧クライアントには `code=410105`（`VERSION_BLOCKED`）が返ります。
+`hasIssued` の反転と `totalPoints` の増加で確認し、`signInDays` に北京の今日が
+含まれていても受取済みと判定します。片方だけ失敗した場合は `PARTIAL`。
+
 ## ブーストプラン（同一スクリプト）
 
 ログインボーナスとブーストプランは**同じスクリプト・同じ実行・同じ結果**で処理されます

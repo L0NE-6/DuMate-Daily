@@ -44,6 +44,15 @@ GET loginBonusInfo
 
 HTTP 200 ou um POST bem-sucedido isolado não é sucesso.
 
+## Check-in em dois lados (2026-12)
+
+O bônus diário foi dividido em dois lados: PC em `console.bce.baidu.com`
+(`bce-sessionid` + `bce-user-info`) e web/móvel em `dumate.baidu.com` (`BDUSS`).
+Todas as requisições levam `dumate-version` e `X-Dumate-Client-Type: desktop`;
+clientes antigos recebem `code=410105` (`VERSION_BLOCKED`). A confirmação exige
+`hasIssued` e aumento de `totalPoints`; `signInDays` com a data de Pequim de hoje
+também conta como já resgatado. Um lado falhando gera `PARTIAL`.
+
 ## Plano Booster (mesmo script)
 
 O bônus de login e o plano booster rodam em **um script, uma execução, um resultado** —

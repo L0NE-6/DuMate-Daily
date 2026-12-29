@@ -4,13 +4,18 @@
 Credentials:
     DUMATE_COOKIES
         One account per line. Each line may be prefixed with "label|".
-        The cookie value must come from a console.bce.baidu.com request and
-        include bce-sessionid. bce-user-info is required when claiming.
+        The cookie value comes from a console.bce.baidu.com request and should
+        include bce-sessionid (PC side) and/or BDUSS (web/mobile side).
+        bce-user-info (csrftoken) is required for the PC side claim.
     DUMATE_COOKIE
         Single-account fallback when DUMATE_COOKIES is empty.
 
-The script reads the pre-claim state, submits the login bonus only when it is
-available, then verifies both hasIssued and the positive totalPoints delta.
+Daily login credits were split into two independent sides: the PC side on
+console.bce.baidu.com (bce-sessionid + bce-user-info) and the web/mobile side
+on dumate.baidu.com (BDUSS). Each side is checked, claimed when still open,
+and read back (hasIssued + positive totalPoints delta). Both sides carry the
+dumate-version / X-Dumate-Client-Type headers that the official version gate
+checks (code 410105 when the version is too low).
 """
 
 from __future__ import annotations
@@ -35,6 +40,12 @@ import requests
 PROVIDER = "dumate"
 DEFAULT_BASE_URL = "https://console.bce.baidu.com"
 BASE_URL_ENV = "DUMATE_BASE_URL"
+# 每日登录积分自 2026-12-21 起拆成两端：PC 端（console）与网页/手机端（dumate.baidu.com）
+DEFAULT_WEB_BASE_URL = "https://dumate.baidu.com"
+WEB_BASE_URL_ENV = "DUMATE_WEB_BASE_URL"
+# 官方活动自 2026-12-22 起校验客户端版本（dumate-version 头），低版本写签到返回 410105
+DEFAULT_CLIENT_VERSION = "1.0.103"
+CLIENT_VERSION_ENV = "DUMATE_CLIENT_VERSION"
 COOKIES_ENV = "DUMATE_COOKIES"
 COOKIE_ENV = "DUMATE_COOKIE"
 COOKIE_FILE_ENV = "DUMATE_COOKIE_FILE"
@@ -60,10 +71,17 @@ QUOTA_OVERVIEW_PATH = (
 USER_INFO_PATH = "/api/dumate/user/info"
 
 REQUEST_TIMEOUT = 20
+# 官方桌面端 1.0.103 的 UA（与 dumate-version 头配套；旧 UA 只影响识别，不影响门禁）
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
+    "DuMate/1.0.103 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
+)
+# 网页/手机端 origin 用浏览器 UA（不伪造客户端 Device-ID）
+WEB_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/150.0.7871.114 Safari/537.36"
 )
 
 
@@ -188,8 +206,8 @@ def parse_cookie(raw: str) -> list[CookieValue]:
     if not cookies:
         raise ConfigError("cookie is empty")
     names = {item.name for item in cookies}
-    if "bce-sessionid" not in names:
-        raise ConfigError("cookie is missing bce-sessionid")
+    if "bce-sessionid" not in names and "BDUSS" not in names:
+        raise ConfigError("cookie is missing bce-sessionid (PC) and BDUSS (web)")
     return cookies
 
 
@@ -266,6 +284,7 @@ def load_accounts(
                 "cookies": cookies,
                 "cookie_header": cookie_header(cookies),
                 "csrf": csrf_token(cookies),
+                "client_version": str(values.get(CLIENT_VERSION_ENV, "") or "").strip(),
             }
         )
     return accounts
@@ -399,6 +418,12 @@ def _request_json(
     except Exception:
         content_type = ""
     if "text/html" in content_type or _looks_like_login_html(text):
+        if re.search(r"captcha|验证码|人机验证|安全验证|滑块", text, re.IGNORECASE):
+            raise APIError(
+                "CAPTCHA_REQUIRED",
+                "official activity requires a captcha; finish it in the official app",
+                http_status=status_code,
+            )
         raise APIError(
             "AUTH_EXPIRED",
             "login session expired; server returned a login page",
@@ -429,6 +454,13 @@ def _request_json(
     code = payload.get("code")
     failed = payload.get("success") is False
     if code not in (None, 0, "0") or failed:
+        if str(code) == "410105":
+            raise APIError(
+                "VERSION_BLOCKED",
+                "官方活动要求更新客户端版本（code 410105）：请更新 DuMate 桌面端，"
+                "或用 DUMATE_CLIENT_VERSION 指定更高版本号",
+                http_status=status_code,
+            )
         if re.search(r"登录|重新登录|login|expired", message, re.IGNORECASE):
             raise APIError(
                 "AUTH_EXPIRED",
@@ -485,10 +517,15 @@ def parse_bonus_info(payload: Any) -> dict[str, Any]:
             "loginBonusInfo does not contain a numeric totalPoints",
         )
     times = _number(payload.get("totalTimes"))
+    days = payload.get("signInDays")
+    sign_in_days = []
+    if isinstance(days, (list, tuple)):
+        sign_in_days = sorted({str(item).strip() for item in days if str(item or "").strip()})
     return {
         "has_issued": issued,
         "bonus_points": points,
         "total_times": int(times) if times is not None else None,
+        "sign_in_days": sign_in_days,
     }
 
 
@@ -509,17 +546,62 @@ def parse_quota(payload: Any) -> dict[str, Any]:
     }
 
 
+def _client_version(account: Mapping[str, Any]) -> str:
+    """客户端版本号：账号级覆盖 > 环境变量 > 默认（官方当前桌面端版本）。"""
+    for value in (
+        account.get("client_version"),
+        os.environ.get(CLIENT_VERSION_ENV),
+        DEFAULT_CLIENT_VERSION,
+    ):
+        text = str(value or "").strip()
+        if re.match(r"^\d+\.\d+\.\d+$", text):
+            return text
+    return DEFAULT_CLIENT_VERSION
+
+
 def _headers(
     account: Mapping[str, Any],
     *,
     base_url: str,
     post: bool,
+    web: bool = False,
 ) -> dict[str, str]:
+    """构造请求头。
+
+    PC 端（console）与网页/手机端（dumate.baidu.com）都要带 ``dumate-version``
+    与 ``X-Dumate-Client-Type: desktop``：官方活动自 2026-12-22 起按版本号门禁，
+    缺这两个头或版本过低会返回 ``code=410105``。网页端保留浏览器 UA / Origin /
+    Referer，不伪造 Device-ID；PC 端写操作额外带 ``csrftoken``。
+    """
+    if web:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": WEB_USER_AGENT,
+            "Origin": base_url,
+            "Referer": base_url + "/app",
+            "Cookie": str(account["cookie_header"]),
+            "dumate-version": _client_version(account),
+            "X-Dumate-Client-Type": "desktop",
+        }
+        if post:
+            headers.update(
+                {
+                    "Content-Type": "application/json",
+                    "X-Requested-With": "XMLHttpRequest",
+                }
+            )
+            csrf = str(account.get("csrf", "") or "")
+            if csrf:
+                headers["csrftoken"] = csrf
+        return headers
+
     headers = {
         "Accept": "application/json",
         "User-Agent": USER_AGENT,
         "Referer": base_url + "/",
         "Cookie": str(account["cookie_header"]),
+        "dumate-version": _client_version(account),
+        "X-Dumate-Client-Type": "desktop",
     }
     if post:
         csrf = str(account.get("csrf", "") or "")
@@ -543,12 +625,14 @@ def _read_bonus_info(
     base_url: str,
     account: Mapping[str, Any],
     secrets: Sequence[str],
+    *,
+    web: bool = False,
 ) -> tuple[dict[str, Any], int]:
     payload, status = _request_json(
         session,
         "GET",
         base_url + LOGIN_BONUS_INFO_PATH,
-        headers=_headers(account, base_url=base_url, post=False),
+        headers=_headers(account, base_url=base_url, post=False, web=web),
         secrets=secrets,
     )
     return parse_bonus_info(payload), status
@@ -628,7 +712,6 @@ DRAW_STATUS_PATH = "/api/dumate/activity/growth-plan/draw/status"
 DRAW_PATH = "/api/dumate/activity/growth-plan/draw"
 CLAIM_PRIZE_PATH = "/api/dumate/activity/growth-plan/prize/claim"
 
-DEFAULT_CLIENT_VERSION = "1.0.82"
 DEFAULT_DEVICE = "pc"
 
 # Task types the front-end only reports after real evidence (query / suiteName)
@@ -1343,53 +1426,60 @@ def extras_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _check_signin(
-    account: Mapping[str, Any],
-    *,
-    mode: str = "claim",
-    base_url: Optional[str] = None,
-    session_factory: Callable[[], requests.Session] = make_session,
-) -> dict[str, Any]:
-    """Process one account without leaking its credentials."""
-    try:
-        resolved_base_url = _normalize_base_url(base_url or resolve_base_url())
-    except ConfigError as exc:
-        return _result(account, "CONFIG_ERROR", False, str(exc))
-
-    secrets = [
-        str(account.get("cookie_header", "")),
-        str(account.get("csrf", "")),
-    ]
+def _cookie_names(account: Mapping[str, Any]) -> set:
+    names = set()
     cookies = account.get("cookies", [])
     if isinstance(cookies, Iterable):
         for item in cookies:
             if isinstance(item, CookieValue):
-                secrets.extend([item.value, item.name + "=" + item.value])
+                names.add(item.name)
+    return names
 
-    if mode == "claim" and not str(account.get("csrf", "") or ""):
-        return _result(
-            account,
-            "CREDENTIAL_INCOMPLETE",
-            False,
-            "cookie is missing bce-user-info, required as the csrftoken",
-        )
 
-    session = None
+def _beijing_today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))
+
+
+def _issued_today(snapshot: Mapping[str, Any]) -> bool:
+    """hasIssued 之外的第二证据：signInDays 含北京今天。"""
+    days = snapshot.get("sign_in_days") or []
+    return _beijing_today() in [str(day) for day in days]
+
+
+def _read_quota_safe(
+    session: requests.Session,
+    base_url: str,
+    account: Mapping[str, Any],
+    secrets: Sequence[str],
+) -> tuple[dict[str, Any], Optional[str]]:
     try:
-        session = session_factory()
+        quota, _, quota_error = _read_quota(session, base_url, account, secrets)
+        return quota, quota_error
+    except Exception as exc:  # 积分总览只做展示，失败不影响签到结论
+        return {}, str(exc)
+
+
+def _run_bonus_side(
+    account: Mapping[str, Any],
+    *,
+    mode: str,
+    base_url: str,
+    session_factory: Callable[[], requests.Session],
+    secrets: Sequence[str],
+    web: bool,
+) -> dict[str, Any]:
+    """单端三段式：读状态 → 按需写签到 → 回读确认。"""
+    session = session_factory()
+    try:
         before, before_status = _read_bonus_info(
-            session,
-            resolved_base_url,
-            account,
-            secrets,
+            session, base_url, account, secrets, web=web
         )
-        quota, _, quota_error = _read_quota(
-            session,
-            resolved_base_url,
-            account,
-            secrets,
+        quota, quota_error = (
+            _read_quota_safe(session, base_url, account, secrets)
+            if not web
+            else ({}, None)
         )
-        if before["has_issued"]:
+        if before["has_issued"] or _issued_today(before):
             return _result(
                 account,
                 "ALREADY_CLAIMED",
@@ -1418,29 +1508,21 @@ def _check_signin(
         _, claim_status = _request_json(
             session,
             "POST",
-            resolved_base_url + LOGIN_BONUS_CLAIM_PATH,
-            headers=_headers(
-                account,
-                base_url=resolved_base_url,
-                post=True,
-            ),
+            base_url + LOGIN_BONUS_CLAIM_PATH,
+            headers=_headers(account, base_url=base_url, post=True, web=web),
             secrets=secrets,
             json_body={},
         )
         after, after_status = _read_bonus_info(
-            session,
-            resolved_base_url,
-            account,
-            secrets,
+            session, base_url, account, secrets, web=web
         )
-        quota, _, quota_error = _read_quota(
-            session,
-            resolved_base_url,
-            account,
-            secrets,
+        quota, quota_error = (
+            _read_quota_safe(session, base_url, account, secrets)
+            if not web
+            else ({}, None)
         )
 
-        if not after["has_issued"]:
+        if not after["has_issued"] and not _issued_today(after):
             return _result(
                 account,
                 "CLAIM_NOT_APPLIED",
@@ -1504,6 +1586,128 @@ def _check_signin(
             close()
 
 
+def _aggregate_sides(pc: Optional[Mapping[str, Any]], web: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """把两端结果合并成一条账号结果。任一端到账即 claimed；部分失败如实标 PARTIAL。"""
+    sides = {}
+    if pc is not None:
+        sides["pc"] = dict(pc)
+    if web is not None:
+        sides["web"] = dict(web)
+    if len(sides) == 1:
+        return next(iter(sides.values()))
+
+    ordered = [sides["pc"], sides["web"]]
+    claimed = [item for item in ordered if item.get("result") == "CLAIMED"]
+    ok_sides = [item for item in ordered if item.get("ok") is True]
+    credit = sum(
+        item.get("credit") or 0 for item in ordered if isinstance(item.get("credit"), (int, float))
+    )
+    message = "；".join(
+        "%s端 %s" % (name, item.get("message") or item.get("result"))
+        for name, item in (("pc", sides["pc"]), ("web", sides["web"]))
+    )
+
+    if len(ok_sides) == len(ordered):
+        base = dict(sides["pc"])
+        base["message"] = message
+        base["sides"] = sides
+        base["credit"] = credit if credit > 0 else base.get("credit")
+        if any(item.get("result") == "AVAILABLE" for item in ordered):
+            base["result"] = "AVAILABLE"
+            base["claimed"] = False
+            base["ok"] = True
+            base["credit"] = None
+        elif claimed:
+            base["result"] = "CLAIMED"
+            base["claimed"] = True
+            base["ok"] = True
+        else:
+            base["result"] = "ALREADY_CLAIMED"
+            base["claimed"] = True
+            base["ok"] = True
+            base["credit"] = 0
+        return base
+
+    failed = [item for item in ordered if item.get("ok") is not True]
+    primary = dict(failed[0])
+    primary["message"] = message
+    primary["sides"] = sides
+    primary["ok"] = False
+    primary["credit"] = credit if credit > 0 else None
+    if ok_sides:
+        primary["result"] = "PARTIAL"
+        primary["claimed"] = bool(claimed)
+    else:
+        primary["claimed"] = False
+    return primary
+
+
+def _check_signin(
+    account: Mapping[str, Any],
+    *,
+    mode: str = "claim",
+    base_url: Optional[str] = None,
+    web_base_url: Optional[str] = None,
+    session_factory: Callable[[], requests.Session] = make_session,
+) -> dict[str, Any]:
+    """Process one account without leaking its credentials.
+
+    每日登录积分自 2026-12-21 起分两端：PC 端（console，需 bce-sessionid + bce-user-info）
+    与网页/手机端（dumate.baidu.com，需 BDUSS）。两端各自独立，缺一端只跑另一端。
+    """
+    try:
+        resolved_base_url = _normalize_base_url(base_url or resolve_base_url())
+        resolved_web_base_url = _normalize_base_url(
+            web_base_url or os.environ.get(WEB_BASE_URL_ENV) or DEFAULT_WEB_BASE_URL
+        )
+    except ConfigError as exc:
+        return _result(account, "CONFIG_ERROR", False, str(exc))
+
+    secrets = [
+        str(account.get("cookie_header", "")),
+        str(account.get("csrf", "")),
+    ]
+    cookies = account.get("cookies", [])
+    if isinstance(cookies, Iterable):
+        for item in cookies:
+            if isinstance(item, CookieValue):
+                secrets.extend([item.value, item.name + "=" + item.value])
+
+    names = _cookie_names(account)
+    has_pc = bool(str(account.get("csrf", "") or "")) or mode == "query"
+    has_web = "BDUSS" in names
+
+    if not has_pc and not has_web:
+        return _result(
+            account,
+            "CREDENTIAL_INCOMPLETE",
+            False,
+            "cookie is missing bce-user-info (csrftoken) and BDUSS (web sign-in)",
+        )
+
+    pc_result: Optional[dict[str, Any]] = None
+    web_result: Optional[dict[str, Any]] = None
+    if has_pc:
+        pc_result = _run_bonus_side(
+            account,
+            mode=mode,
+            base_url=resolved_base_url,
+            session_factory=session_factory,
+            secrets=secrets,
+            web=False,
+        )
+    if has_web:
+        web_result = _run_bonus_side(
+            account,
+            mode=mode,
+            base_url=resolved_web_base_url,
+            session_factory=session_factory,
+            secrets=secrets,
+            web=True,
+        )
+    return _aggregate_sides(pc_result, web_result)
+
+
 def _account_secrets(account: Mapping[str, Any]) -> list[str]:
     """Credential values that must never appear in a message or a report."""
     secrets = [
@@ -1527,6 +1731,7 @@ def check_account(
     *,
     mode: str = "claim",
     base_url: Optional[str] = None,
+    web_base_url: Optional[str] = None,
     session_factory: Callable[[], requests.Session] = make_session,
     booster: bool = True,
     booster_options: Optional[Mapping[str, Any]] = None,
@@ -1536,6 +1741,7 @@ def check_account(
         account,
         mode=mode,
         base_url=base_url,
+        web_base_url=web_base_url,
         session_factory=session_factory,
     )
     options = dict(booster_options or {})
@@ -1601,6 +1807,7 @@ def run_accounts(
     *,
     mode: str = "claim",
     base_url: Optional[str] = None,
+    web_base_url: Optional[str] = None,
     session_factory: Callable[[], requests.Session] = make_session,
     output: Callable[[Mapping[str, Any]], None] = emit,
     booster: bool = True,
@@ -1612,6 +1819,7 @@ def run_accounts(
             account,
             mode=mode,
             base_url=base_url,
+            web_base_url=web_base_url,
             session_factory=session_factory,
             booster=booster,
             booster_options=booster_options,

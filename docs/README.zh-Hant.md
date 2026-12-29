@@ -40,6 +40,14 @@ GET loginBonusInfo
 
 只有 HTTP 200 或 POST 成功回執，不算完成。
 
+## 雙端簽到（2026-12）
+
+每日登入積分已拆成兩端：PC 端 `console.bce.baidu.com`（`bce-sessionid` + `bce-user-info`）
+與網頁/手機端 `dumate.baidu.com`（`BDUSS`）。所有請求帶 `dumate-version` 與
+`X-Dumate-Client-Type: desktop`；官方版本門檻會回 `code=410105`（`VERSION_BLOCKED`）。
+只有 `hasIssued` 翻轉且 `totalPoints` 增加才算領取；`signInDays` 含北京今天也算今日已領。
+一端成功一端失敗回報 `PARTIAL`。
+
 ## 充能計劃（同一腳本）
 
 簽到與充能計劃在同一個腳本、同一次執行、同一條結果裡，**沒有第二個入口**。

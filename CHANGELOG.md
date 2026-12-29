@@ -2,6 +2,25 @@
 
 All notable changes to DuMate Daily are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+### Changed
+
+- 每日登录积分改为**双端签到**：PC 端（`console.bce.baidu.com`，`bce-sessionid` + `bce-user-info`）
+  与网页/手机端（`dumate.baidu.com`，`BDUSS`）各自 `loginBonusInfo → loginBonus → loginBonusInfo`；
+  Cookie 里只有一端凭据时只跑那一端，两端都有时分别检查。
+- 所有签到请求补上 `dumate-version` 与 `X-Dumate-Client-Type: desktop`：官方活动自 2026-12-22
+  起按客户端版本门禁，默认版本升到 `1.0.103`，可用 `DUMATE_CLIENT_VERSION` 覆盖。
+- `loginBonusInfo` 新增解析 `signInDays`：含北京今天即视为今日已领（`hasIssued` 之外的第二证据）。
+- 结果新增 `PARTIAL`（一端成功一端失败）与 `VERSION_BLOCKED`（`code=410105`，不再混成登录失效）。
+- 页面要求验证码/人机验证时返回 `CAPTCHA_REQUIRED`，不当作登录失效。
+- Cookie 校验放宽为 `bce-sessionid` 或 `BDUSS` 至少一个；新增 `DUMATE_WEB_BASE_URL`。
+
+### Tests
+
+- 新增双端签到、版本门禁头、`410105`、`signInDays`、部分失败、仅网页端凭据等 9 条回归；
+  全量 59 个单测通过。
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

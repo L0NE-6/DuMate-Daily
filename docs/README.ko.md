@@ -40,6 +40,15 @@ GET loginBonusInfo
 
 HTTP 200 또는 POST 성공만으로는 완료가 아닙니다.
 
+## 양단 체크인(2026-12)
+
+일일 로그인 포인트가 PC 측(`console.bce.baidu.com`, `bce-sessionid` + `bce-user-info`)과
+웹/모바일 측(`dumate.baidu.com`, `BDUSS`)으로 나뉘었습니다. 모든 요청에
+`dumate-version`과 `X-Dumate-Client-Type: desktop`을 붙이며, 구버전은
+`code=410105`(`VERSION_BLOCKED`)를 받습니다. `hasIssued` 전환과 `totalPoints`
+증가로 확인하고, `signInDays`에 베이징 오늘이 있으면 수령 완료로 봅니다.
+한쪽만 실패하면 `PARTIAL`.
+
 ## 부스트 플랜 (동일 스크립트)
 
 로그인 보너스와 부스트 플랜은 **하나의 스크립트, 한 번의 실행, 하나의 결과**로 처리됩니다

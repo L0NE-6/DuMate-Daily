@@ -44,6 +44,17 @@ GET loginBonusInfo
 
 An HTTP 200 or a successful POST response alone is not success.
 
+## Two-sided check-in (2026-12)
+
+Daily login credits are now two independent sides: the PC side on
+`console.bce.baidu.com` (`bce-sessionid` + `bce-user-info`) and the web/mobile
+side on `dumate.baidu.com` (`BDUSS`). Every request carries `dumate-version`
+and `X-Dumate-Client-Type: desktop`; the official version gate answers
+`code=410105` (`VERSION_BLOCKED`) for old clients. A side counts as claimed
+only when `hasIssued` flips and `totalPoints` rises; `signInDays` containing
+today's Beijing date also counts as already claimed. One side succeeding while
+the other fails reports `PARTIAL`.
+
 ## Booster Plan (same script)
 
 The login bonus and the booster plan run in **one script, one run, one result** —
